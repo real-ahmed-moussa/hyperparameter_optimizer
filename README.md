@@ -276,6 +276,13 @@ optimizer.optimizePSO(X, y, nParticles=8, bounds=[(1e-4, 1e-1), (1, 4)])
 
 Pass several metrics in `scoring` and call `optimizeNSGA2`. One cross-validation run computes all of them, so extra objectives cost no extra training. The result is the **Pareto front**: the configurations where no metric can improve without another getting worse.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="imgs/pareto_front_dark.png">
+    <img src="imgs/pareto_front_light.png" alt="NSGA-II Pareto front of precision vs. recall for a logistic regression tuned over C and its decision threshold" width="720">
+  </picture>
+</p>
+
 - `opt_type` can be one value for all metrics or a list, e.g. `["max", "min"]`.
 - `"fit_time"` is a special objective: the mean training time per fold in seconds (always minimized unless `opt_type` is a list).
 - The precision/recall trade-off is driven mostly by the decision **threshold**, so tune it too: wrap a Scikit-learn classifier in `FixedThresholdClassifier` (Scikit-learn ≥ 1.5), or tune `"threshold"` directly on `KerasModel`/`TorchModel`.
@@ -312,6 +319,13 @@ Accuracy against training time works the same way: `scoring=["accuracy", "fit_ti
 ## 🧠 How It Works
 
 This library leverages four optimization techniques—**Particle Swarm Optimization (PSO), Pattern Search (PS), a Genetic Algorithm (GA), and NSGA-II**—to explore the hyperparameter space effectively.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="imgs/optimizer_comparison_dark.png">
+    <img src="imgs/optimizer_comparison_light.png" alt="Best cross-validation accuracy found by PSO, Pattern Search and the Genetic Algorithm while tuning an SVM, over 120 evaluations" width="720">
+  </picture>
+</p>
 
     Particle Swarm Optimization simulates a group of particles (candidate solutions) moving through the search space. Each particle adjusts its position based on its own best-known position and the best-known position among its peers, enabling a balance between exploration and exploitation as the swarm converges toward an optimal solution.
 
