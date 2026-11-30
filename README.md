@@ -29,6 +29,8 @@ pip install hyperparameter-optimizer
 - ✅ Metaheuristic optimization using Particle Swarm Optimization (PSO) and Pattern Search (PS)
 - ✅ Supports continuous, integer, and categorical hyperparameters
 - ✅ Compatible with any Scikit-learn estimator
+- ✅ Native TensorFlow/Keras and PyTorch support (`KerasModel`, `TorchModel`)
+- ✅ Any custom objective function `f(params, features, target) -> score`
 - ✅ Custom scoring metrics
 - ✅ Cross-validation built-in
 - ✅ Verbose logging and full traceability
@@ -41,14 +43,17 @@ pip install hyperparameter-optimizer
 
 ```python
 HyperparameterOptimizer(
-                            obj_func,                       # machine learning model or pipeline being created
-                            params,                         # dictionary of parameters for which the model is to be optimized.
-                            scoring,                        # scoring metric (e.g., 'accuracy')
+                            obj_func,                       # Scikit-learn model/pipeline, KerasModel, TorchModel, or a function f(params, features, target) -> score.
+                            params,                         # dictionary whose keys are the hyperparameter names, in the same order as `bounds`.
+                            scoring,                        # scoring metric (e.g., 'accuracy'); not used for a plain function objective.
                             opt_type="max",                 # type of optimization: "max" for maximization (default) or "min" for minimization.
                             cv=5,                           # number of cross-validation folds
-                            verbose=1                       # binary with a value of 1 (default) to show iteration information.
+                            verbose=1,                      # binary with a value of 1 (default) to show iteration information.
+                            n_jobs=-1                       # parallel jobs for Scikit-learn cross-validation (-1 = all cores).
 )
 ```
+
+After a run, `optimizer.best_params` holds the best hyperparameters as a dict, and a Scikit-learn `obj_func` is left set to them (not refit).
 
 ### `optimizePSO`
 
@@ -140,6 +145,78 @@ Gbest_history2, Gbest_pos2, Gbest_score2 = optimizer.optimizePS(
 print("Best Params:", Gbest_pos2)
 print("Best Score:", Gbest_score2)
 
+```
+
+---
+
+## 🔥 TensorFlow/Keras and PyTorch
+
+Wrap a function that **builds** the network in `KerasModel` or `TorchModel`. The optimizer then cross-validates natively: on every fold it builds a fresh model with the candidate hyperparameters, trains it and scores it on the held-out data. TensorFlow and PyTorch are only imported when you use these wrappers.
+
+- The names `epochs`, `batch_size`, `learning_rate` and `optimizer` tune the training loop; every other name is passed to your build function.
+- `task` is `"classification"` (default) or `"regression"`. For classification, use 1 output unit for 2 classes or one unit per class otherwise; labels can be any values (strings too).
+- The loss defaults to binary/categorical cross-entropy or MSE to match the task, or pass your own with `loss=`.
+- Scoring: `accuracy`, `balanced_accuracy`, `f1`, `f1_macro`, `f1_weighted`, `precision`, `recall`, `roc_auc`, `r2`, `neg_mean_squared_error`, `neg_root_mean_squared_error`, `neg_mean_absolute_error`, or a function `f(y_true, y_pred)`.
+- Folds run one at a time. Each candidate trains `cv` networks, so keep `epochs`, `cv`, `nParticles` and `maxIter` modest.
+
+**Keras** (outputs are probabilities by default, i.e. a sigmoid/softmax output layer; set `from_logits=True` otherwise):
+
+```python
+import keras
+from hyperparameter_optimizer import HyperparameterOptimizer
+from hyperparameter_optimizer.core import KerasModel
+
+def build(units, dropout):
+    return keras.Sequential([
+        keras.Input((X.shape[1],)),
+        keras.layers.Dense(units, activation="relu"),
+        keras.layers.Dropout(dropout),
+        keras.layers.Dense(1, activation="sigmoid"),
+    ])
+
+optimizer = HyperparameterOptimizer(
+                                        obj_func=KerasModel(build, epochs=20),
+                                        params={"units": [], "dropout": [], "learning_rate": [], "batch_size": []},
+                                        scoring="accuracy",
+                                        cv=3
+                                    )
+optimizer.optimizePSO(X, y, nParticles=5, maxIter=5,
+                      bounds=[(8, 128), (0.0, 0.5), (1e-4, 1e-2), [16, 32, 64]])
+print(optimizer.best_params)
+```
+
+**PyTorch** (outputs are logits by default, i.e. no final sigmoid/softmax; set `from_logits=False` otherwise; `device` defaults to CUDA when available):
+
+```python
+from torch import nn
+from hyperparameter_optimizer import HyperparameterOptimizer
+from hyperparameter_optimizer.core import TorchModel
+
+def build(hidden, dropout):
+    return nn.Sequential(nn.Linear(X.shape[1], hidden), nn.ReLU(), nn.Dropout(dropout), nn.Linear(hidden, 3))
+
+optimizer = HyperparameterOptimizer(
+                                        obj_func=TorchModel(build, epochs=30),
+                                        params={"hidden": [], "dropout": [], "learning_rate": [], "optimizer": []},
+                                        scoring="f1_macro",
+                                        cv=3
+                                    )
+optimizer.optimizePS(X, y, bounds=[(8, 128), (0.0, 0.5), (1e-4, 1e-2), ["adam", "adamw", "sgd"]],
+                     mesh_size_coeff=0.3, acc_coeff=2, contr_coeff=0.5, maxIter=10)
+print(optimizer.best_params)
+```
+
+**Any other framework** – pass a plain function that trains and validates however you like and returns a score:
+
+```python
+from hyperparameter_optimizer import HyperparameterOptimizer
+
+def objective(params, features, target):
+    ...                                    # train with params["lr"], params["layers"], ...
+    return validation_score
+
+optimizer = HyperparameterOptimizer(objective, {"lr": [], "layers": []}, scoring=None)
+optimizer.optimizePSO(X, y, nParticles=8, bounds=[(1e-4, 1e-1), (1, 4)])
 ```
 
 ---

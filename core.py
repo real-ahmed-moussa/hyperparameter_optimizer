@@ -1,5 +1,6 @@
 # Import Libraries
 from sklearn.model_selection import KFold, cross_val_score
+import inspect
 import numpy as np
 import time
 
@@ -36,21 +37,30 @@ def _obj_array(values):
 class HyperparameterOptimizer:
 
     # [1] Initialization Method
-    def __init__(self, obj_func, params, scoring, opt_type="max", cv=5, verbose=1):
+    def __init__(self, obj_func, params, scoring, opt_type="max", cv=5, verbose=1, n_jobs=-1):
         """
         Initialize the HyperparameterOptimizer class with configuration settings.
 
         Args:
-            obj_func: The machine learning model or pipeline to be optimized.
+            obj_func: What to optimize. One of:
+                      (1) A Scikit-learn compatible model or pipeline (anything with get_params/set_params).
+                      (2) A KerasModel or TorchModel wrapper (see below) for native TensorFlow/Keras or PyTorch models.
+                      (3) A plain function f(params, features, target) -> score, where params is a dict of
+                          hyperparameter values. The function does its own training/validation; `cv` and `scoring` are not used.
             params (dict): Dictionary whose keys are the hyperparameter names, in the same order as `bounds`.
-            scoring (str): Performance metric for evaluation.
+            scoring (str or callable): Performance metric for evaluation. For Scikit-learn models, any Scikit-learn scoring.
+                                       For KerasModel/TorchModel, one of the names in SUPPORTED_SCORING or a function
+                                       f(y_true, y_pred) -> float.
             opt_type (str): Optimization mode - "max" for maximization or "min" for minimization.
             cv (int): Number of cross-validation folds.
             verbose (int): Flag for verbosity (1 to enable logging).
+            n_jobs (int): Number of parallel jobs for Scikit-learn cross-validation (-1 uses all cores).
+                          KerasModel/TorchModel folds always run one at a time.
         """
 
         if opt_type not in ("max", "min"):
             raise ValueError("opt_type must be 'max' or 'min', got {!r}.".format(opt_type))
+        self._backend = _detect_backend(obj_func)
 
         self.obj_func = obj_func
         self.params = params
@@ -58,6 +68,8 @@ class HyperparameterOptimizer:
         self.opt_type = opt_type
         self.cv = cv
         self.verbose = verbose
+        self.n_jobs = n_jobs
+        self.best_params = None
 
 
     # Helper: Is `new` a Better Score than `old`?
@@ -70,15 +82,23 @@ class HyperparameterOptimizer:
         if len(bounds) != len(self.params):
             raise ValueError("Got {} bounds for {} parameters; they must match one-to-one and in order."
                              .format(len(bounds), len(self.params)))
-        valid = self.obj_func.get_params()
-        unknown = [k for k in self.params if k not in valid]
-        if unknown:
-            raise ValueError("These parameters are not valid for the model: {}.".format(unknown))
+        if self._backend == "sklearn":
+            valid = self.obj_func.get_params()
+        elif self._backend == "framework":
+            valid = self.obj_func.param_names()                                         # None when build_fn accepts **kwargs
+        else:
+            valid = None                                                                # Plain function: names are its own business
+        if valid is not None:
+            unknown = [k for k in self.params if k not in valid]
+            if unknown:
+                raise ValueError("These parameters are not valid for the model: {}.".format(unknown))
 
 
-    # Helper: Set the Best Parameters Found onto the Model
+    # Helper: Record the Best Parameters Found (and set them onto a Scikit-learn model)
     def _apply_params(self, dec_vars):
-        self.obj_func.set_params(**dict(zip(self.params, dec_vars)))
+        self.best_params = dict(zip(self.params, dec_vars))
+        if self._backend == "sklearn":
+            self.obj_func.set_params(**self.best_params)
 
 
     # [2] Particle Swarm Optimization Method
@@ -457,11 +477,22 @@ class HyperparameterOptimizer:
             cv_score (float): Mean cross-validation score for the given hyperparameter values.
         """
 
+        # Match Keys and Values One-to-one, in Order
+        values = dict(zip(self.params, dec_vars))
+
+        # Plain Function: it Does its Own Training and Validation
+        if self._backend == "callable":
+            return float(self.obj_func(values, features, target))
+
         # Defining Cross-validation Object
         kf = KFold(n_splits=self.cv, shuffle=True, random_state=1)
 
-        # Set the Decision Variables onto the Model (keys and values are matched one-to-one, in order)
-        self._apply_params(dec_vars)
+        # Native Deep-learning Model: the Wrapper Runs the Folds Itself
+        if self._backend == "framework":
+            return self.obj_func.cv_score(values, features, target, kf, self.scoring)
+
+        # Scikit-learn: Set the Decision Variables onto the Model
+        self.obj_func.set_params(**values)
 
         # Evaluate Objective Function Value through Cross-validation [Time Consuming!]
         cv_score = cross_val_score(
@@ -471,7 +502,269 @@ class HyperparameterOptimizer:
                                     cv=kf,
                                     scoring= self.scoring,
                                     error_score="raise",
-                                    n_jobs=-1
+                                    n_jobs=self.n_jobs
                                     ).mean()
 
         return cv_score
+
+
+""" [2] Native Deep-learning Backends (TensorFlow/Keras and PyTorch) """
+
+SUPPORTED_SCORING = ("accuracy", "balanced_accuracy", "f1", "f1_macro", "f1_weighted", "precision", "recall",
+                     "roc_auc", "r2", "neg_mean_squared_error", "neg_root_mean_squared_error", "neg_mean_absolute_error")
+
+
+def _scoring_table():
+    """Scoring names supported by KerasModel/TorchModel -> (metric function, which predictions it needs)."""
+    from sklearn import metrics as m
+    return {
+        "accuracy":                     (m.accuracy_score, "labels"),
+        "balanced_accuracy":            (m.balanced_accuracy_score, "labels"),
+        "f1":                           (m.f1_score, "labels"),
+        "f1_macro":                     (lambda t, p: m.f1_score(t, p, average="macro"), "labels"),
+        "f1_weighted":                  (lambda t, p: m.f1_score(t, p, average="weighted"), "labels"),
+        "precision":                    (m.precision_score, "labels"),
+        "recall":                       (m.recall_score, "labels"),
+        "roc_auc":                      (None, "scores"),
+        "r2":                           (m.r2_score, "values"),
+        "neg_mean_squared_error":       (lambda t, p: -m.mean_squared_error(t, p), "values"),
+        "neg_root_mean_squared_error":  (lambda t, p: -np.sqrt(m.mean_squared_error(t, p)), "values"),
+        "neg_mean_absolute_error":      (lambda t, p: -m.mean_absolute_error(t, p), "values"),
+    }
+
+
+def _detect_backend(obj_func):
+    """Work out how the optimizer should evaluate `obj_func`."""
+    if isinstance(obj_func, _FrameworkModel):
+        return "framework"
+    if hasattr(obj_func, "get_params") and hasattr(obj_func, "set_params"):
+        return "sklearn"
+    root = type(obj_func).__module__.split(".")[0]
+    if root in ("keras", "tensorflow", "tf_keras"):
+        raise TypeError("Pass a function that builds the Keras model, wrapped in KerasModel(build_fn, ...), not a model instance.")
+    if root == "torch":
+        raise TypeError("Pass a function that builds the PyTorch module, wrapped in TorchModel(build_fn, ...), not a module instance.")
+    if callable(obj_func):
+        return "callable"
+    raise TypeError("obj_func must be a Scikit-learn model, a KerasModel/TorchModel, or a function f(params, features, target).")
+
+
+class _FrameworkModel:
+    """Shared logic for KerasModel and TorchModel: parameter routing, cross-validation, and scoring."""
+
+    # Hyperparameters Consumed by the Training Loop (everything else is passed to build_fn)
+    TRAIN_PARAMS = ("epochs", "batch_size", "learning_rate", "optimizer")
+
+    def __init__(self, build_fn, task, loss, optimizer, learning_rate, epochs, batch_size, from_logits):
+        if task not in ("classification", "regression"):
+            raise ValueError("task must be 'classification' or 'regression', got {!r}.".format(task))
+        self.build_fn = build_fn
+        self.task = task
+        self.loss = loss
+        self.optimizer = optimizer
+        self.learning_rate = learning_rate
+        self.epochs = epochs
+        self.batch_size = batch_size
+        self.from_logits = from_logits
+
+    def param_names(self):
+        """Names that can be tuned: build_fn's arguments plus the training parameters (None if build_fn takes **kwargs)."""
+        sig = inspect.signature(self.build_fn).parameters.values()
+        if any(p.kind == p.VAR_KEYWORD for p in sig):
+            return None
+        return {p.name for p in sig} | set(self.TRAIN_PARAMS)
+
+    def _split_params(self, values):
+        """Split tuned values into training settings and build_fn arguments."""
+        train = {k: values.get(k, getattr(self, k)) for k in self.TRAIN_PARAMS}
+        train["epochs"], train["batch_size"] = int(train["epochs"]), int(train["batch_size"])
+        train["learning_rate"] = float(train["learning_rate"])
+        model = {k: v for k, v in values.items() if k not in self.TRAIN_PARAMS}
+        return train, model
+
+    def cv_score(self, values, features, target, splitter, scoring):
+        """Train a fresh model on each fold and return the mean validation score."""
+        X = np.asarray(features, dtype=np.float32)
+        y = np.asarray(target)
+        if self.task == "classification":
+            classes, y = np.unique(y, return_inverse=True)                              # Labels -> 0..k-1 (works for strings too)
+            self._n_classes = len(classes)
+        else:
+            y = y.astype(np.float32)
+            self._n_classes = None
+
+        if callable(scoring):
+            metric, needs = scoring, ("labels" if self.task == "classification" else "values")
+        elif scoring in SUPPORTED_SCORING:
+            metric, needs = _scoring_table()[scoring]
+        else:
+            raise ValueError("Unsupported scoring {!r} for KerasModel/TorchModel. Use one of {} or a function f(y_true, y_pred)."
+                             .format(scoring, SUPPORTED_SCORING))
+
+        train, model = self._split_params(values)
+        scores = []
+        for tr_idx, va_idx in splitter.split(X):
+            raw = np.asarray(self._fit_predict(model, train, X[tr_idx], y[tr_idx], X[va_idx]))
+            scores.append(self._score(metric, needs, y[va_idx], raw))
+        return float(np.mean(scores))
+
+    def _score(self, metric, needs, y_true, raw):
+        """Turn raw network outputs into predictions and score them."""
+        if self.task == "regression":
+            pred = raw.reshape(-1) if raw.ndim > 1 and raw.shape[1] == 1 else raw
+            return metric(y_true, pred)
+
+        if raw.ndim == 1 or raw.shape[1] == 1:                                          # Binary: one output unit
+            proba = raw.reshape(-1)
+            if self.from_logits:
+                proba = 1 / (1 + np.exp(-proba))
+            labels = (proba >= 0.5).astype(int)
+        else:                                                                           # Multi-class: one unit per class
+            proba = raw
+            if self.from_logits:
+                e = np.exp(raw - raw.max(axis=1, keepdims=True))
+                proba = e / e.sum(axis=1, keepdims=True)
+            labels = proba.argmax(axis=1)
+
+        if needs == "labels":
+            return metric(y_true, labels)
+        from sklearn.metrics import roc_auc_score                                       # roc_auc needs probabilities
+        if proba.ndim == 2 and proba.shape[1] == 2:
+            return roc_auc_score(y_true, proba[:, 1])
+        if proba.ndim == 2:
+            return roc_auc_score(y_true, proba, multi_class="ovr")
+        return roc_auc_score(y_true, proba)
+
+    def _fit_predict(self, model_params, train_params, X_train, y_train, X_val):
+        raise NotImplementedError
+
+
+class KerasModel(_FrameworkModel):
+    """
+    Wrap a TensorFlow/Keras model so the optimizer can tune it natively.
+
+    Args:
+        build_fn: A function that takes hyperparameters as keyword arguments and returns an (uncompiled) Keras model.
+                  Any tuned parameter that is not a training parameter (see below) is passed to it.
+        task (str): "classification" or "regression".
+        loss: Keras loss. Defaults to binary_crossentropy (2 classes), sparse_categorical_crossentropy (3+ classes)
+              or mse (regression).
+        optimizer: Keras optimizer name (e.g. "adam") or class. Tunable as "optimizer".
+        learning_rate (float): Tunable as "learning_rate".
+        epochs (int): Tunable as "epochs".
+        batch_size (int): Tunable as "batch_size".
+        from_logits (bool): False if the output layer applies sigmoid/softmax (the Keras convention), True for raw logits.
+        fit_kwargs (dict): Extra keyword arguments for model.fit (e.g. callbacks).
+
+    For classification, use 1 output unit for 2 classes, or one unit per class otherwise. Labels can be any values;
+    they are encoded to 0..k-1 internally.
+    """
+
+    def __init__(self, build_fn, task="classification", loss=None, optimizer="adam", learning_rate=1e-3,
+                 epochs=10, batch_size=32, from_logits=False, fit_kwargs=None):
+        super().__init__(build_fn, task, loss, optimizer, learning_rate, epochs, batch_size, from_logits)
+        self.fit_kwargs = fit_kwargs or {}
+
+    def _fit_predict(self, model_params, train_params, X_train, y_train, X_val):
+        try:
+            import keras
+        except ImportError:
+            from tensorflow import keras
+
+        keras.backend.clear_session()                                                   # Free graphs from previous folds
+        model = self.build_fn(**model_params)
+
+        opt = train_params["optimizer"]
+        if isinstance(opt, str):
+            opt = type(keras.optimizers.get(opt))                                       # Name -> optimizer class
+        if not isinstance(opt, type):
+            raise TypeError("KerasModel optimizer must be a name or an optimizer class (a fresh one is made per fold).")
+
+        loss = self.loss
+        if loss is None:
+            if self.task == "regression":
+                loss = keras.losses.MeanSquaredError()
+            elif self._n_classes == 2:
+                loss = keras.losses.BinaryCrossentropy(from_logits=self.from_logits)
+            else:
+                loss = keras.losses.SparseCategoricalCrossentropy(from_logits=self.from_logits)
+
+        model.compile(optimizer=opt(learning_rate=train_params["learning_rate"]), loss=loss)
+        model.fit(X_train, y_train, epochs=train_params["epochs"], batch_size=train_params["batch_size"],
+                  verbose=0, **self.fit_kwargs)
+        return model.predict(X_val, batch_size=train_params["batch_size"], verbose=0)
+
+
+class TorchModel(_FrameworkModel):
+    """
+    Wrap a PyTorch model so the optimizer can tune it natively.
+
+    Args:
+        build_fn: A function that takes hyperparameters as keyword arguments and returns a torch.nn.Module.
+                  Any tuned parameter that is not a training parameter (see below) is passed to it.
+        task (str): "classification" or "regression".
+        loss: A loss instance or class (e.g. nn.CrossEntropyLoss). Defaults to BCEWithLogitsLoss (2 classes),
+              CrossEntropyLoss (3+ classes) or MSELoss (regression).
+        optimizer: Optimizer name ("adam", "adamw", "sgd", "rmsprop", "adagrad") or a torch.optim class. Tunable as "optimizer".
+        learning_rate (float): Tunable as "learning_rate".
+        epochs (int): Tunable as "epochs".
+        batch_size (int): Tunable as "batch_size".
+        from_logits (bool): True if the module outputs raw logits (the PyTorch convention), False for probabilities.
+        device (str): e.g. "cpu", "cuda", "mps". Defaults to "cuda" when available, otherwise "cpu".
+
+    For classification, use 1 output unit for 2 classes, or one unit per class otherwise. Labels can be any values;
+    they are encoded to 0..k-1 internally.
+    """
+
+    _OPTIMIZERS = {"adam": "Adam", "adamw": "AdamW", "sgd": "SGD", "rmsprop": "RMSprop", "adagrad": "Adagrad"}
+
+    def __init__(self, build_fn, task="classification", loss=None, optimizer="adam", learning_rate=1e-3,
+                 epochs=10, batch_size=32, from_logits=True, device=None):
+        super().__init__(build_fn, task, loss, optimizer, learning_rate, epochs, batch_size, from_logits)
+        self.device = device
+
+    def _fit_predict(self, model_params, train_params, X_train, y_train, X_val):
+        import torch
+        from torch import nn
+        from torch.utils.data import DataLoader, TensorDataset
+
+        device = self.device or ("cuda" if torch.cuda.is_available() else "cpu")
+        model = self.build_fn(**model_params).to(device)
+
+        opt = train_params["optimizer"]
+        if isinstance(opt, str):
+            if opt.lower() not in self._OPTIMIZERS:
+                raise ValueError("Unknown optimizer {!r}; use one of {} or a torch.optim class.".format(opt, list(self._OPTIMIZERS)))
+            opt = getattr(torch.optim, self._OPTIMIZERS[opt.lower()])
+        opt = opt(model.parameters(), lr=train_params["learning_rate"])
+
+        loss_fn = self.loss
+        if loss_fn is None:
+            if self.task == "regression":
+                loss_fn = nn.MSELoss()
+            else:
+                loss_fn = nn.BCEWithLogitsLoss() if self._n_classes == 2 else nn.CrossEntropyLoss()
+        elif isinstance(loss_fn, type):
+            loss_fn = loss_fn()
+        class_targets = isinstance(loss_fn, (nn.CrossEntropyLoss, nn.NLLLoss))         # These need integer class labels
+
+        Xt = torch.as_tensor(X_train)
+        yt = torch.as_tensor(y_train).long() if class_targets else torch.as_tensor(y_train).float()
+        loader = DataLoader(TensorDataset(Xt, yt), batch_size=train_params["batch_size"], shuffle=True)
+
+        model.train()
+        for _ in range(train_params["epochs"]):
+            for xb, yb in loader:
+                xb, yb = xb.to(device), yb.to(device)
+                opt.zero_grad()
+                out = model(xb)
+                if not class_targets and out.ndim == yb.ndim + 1 and out.shape[-1] == 1:
+                    out = out.squeeze(-1)                                               # (n, 1) output vs (n,) target
+                loss_fn(out, yb).backward()
+                opt.step()
+
+        model.eval()
+        val_loader = DataLoader(TensorDataset(torch.as_tensor(X_val)), batch_size=train_params["batch_size"])
+        with torch.no_grad():
+            outputs = [model(xb.to(device)).cpu() for (xb,) in val_loader]
+        return torch.cat(outputs).numpy()
